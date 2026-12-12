@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { OmniAiPlugin, _internal } from "../index.mjs"
-import { countResponsesModelTurns } from "../history.mjs"
+import { countResponsesModelTurns, packResponsesHistory } from "../history.mjs"
 import { TURN_LIMIT_CACHE_FILE } from "../turn-limits.mjs"
 
 const fixtures = []
@@ -246,6 +246,85 @@ test("独立账号分别使用自己的模型 Key 和网页会话", async () => 
   expect(fixture.calls.at(-1).auth).toBe("Bearer other-account-key")
   expect((await fixture.plugin.auth.checkin(async () => secondAuth)).outcome).toBe("ineligible")
   expect(fixture.state.claimCalls).toBe(0)
+})
+
+async function sendHistory(fixture, plugin, input, model = "new-provider-model", stream = false) {
+  const loader = await plugin.auth.loader(async () => fixture.auth)
+  return loader.fetch(fixture.origin + "/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model, input, stream }),
+  })
+}
+
+test("Magpie 主动归档覆盖新模型，分批移动边界并支持实时关闭", async () => {
+  const fixture = await site()
+  let enabled = true
+  const plugin = await OmniAiPlugin({ magpie: {
+    option: (provider, key) => provider === "omniai" && key === "proactive-history" && enabled,
+  } }, { baseUrl: fixture.origin + "/v1" })
+  expect(plugin.auth.options?.find(option => option.key === "proactive-history")?.default).toBe(true)
+  let previous
+  for (const [count, keep] of [[79, 79], [80, 50], [100, 70], [109, 79], [110, 50], [210, 60]]) {
+    const input = history(count)
+    const response = await sendHistory(fixture, plugin, input)
+    expect(response.status).toBe(200)
+    const packed = fixture.calls.at(-1).body.input
+    expect(countResponsesModelTurns(packed)).toBe(keep)
+    if (count === keep) expect(packed).toEqual(input)
+    else expect([...JSON.parse(packed[0].content[1].text), ...packed.slice(1)]).toEqual(input)
+    if (count === 100 || count === 109) expect(packed[0]).toEqual(previous)
+    previous = packed[0]
+  }
+  enabled = false
+  await sendHistory(fixture, plugin, history(80))
+  expect(fixture.calls.at(-1).body.input).toEqual(history(80))
+  expect(fixture.calls).toHaveLength(7)
+})
+
+test("旧归档重打包只剔除顶层推理密文，保留摘要、工具、近期密文与原始输入", async () => {
+  const fixture = await site()
+  const plugin = await OmniAiPlugin({}, { baseUrl: fixture.origin + "/v1", proactiveHistory: true })
+  const input = history(110)
+  const reasoning = { type: "reasoning", encrypted_content: "old-seal", summary: [{ type: "summary_text", text: "keep" }] }
+  input[2].output = JSON.stringify(reasoning)
+  input[2].metadata = { ...reasoning }
+  input.splice(1, 0, reasoning)
+  input.splice(-3, 0, { ...reasoning, encrypted_content: "recent-seal" })
+  const previous = packResponsesHistory(input, undefined, 100)
+  const expected = structuredClone(input)
+  delete expected[1].encrypted_content
+  for (const source of [input, previous]) {
+    await sendHistory(fixture, plugin, source)
+    const packed = fixture.calls.at(-1).body.input
+    expect([...JSON.parse(packed[0].content[1].text), ...packed.slice(1)]).toEqual(expected)
+    expect(packed.slice(1)).toContainEqual(input.at(-4))
+  }
+  expect(input[1].encrypted_content).toBe("old-seal")
+  expect(JSON.parse(previous[0].content[1].text)[1].encrypted_content).toBe("old-seal")
+})
+
+test("主动归档后更严格的上限只影响当前模型，流式开始后不重放", async () => {
+  const fixture = await site()
+  fixture.state.modelCeiling = 50
+  const plugin = await OmniAiPlugin({}, { baseUrl: fixture.origin + "/v1", proactiveHistory: true })
+  const response = await sendHistory(fixture, plugin, history(80), "gpt-6.1-sol", true)
+  expect(await response.text()).toContain("response.completed")
+  await sendHistory(fixture, plugin, history(80), "gpt-6.1-sol")
+  fixture.state.modelCeiling = 100
+  fixture.state.streamAfterOutput = true
+  const failed = await sendHistory(fixture, plugin, history(80), "future-model", true)
+  expect(await failed.text()).toContain("already-visible")
+  expect(fixture.calls.map(call => countResponsesModelTurns(call.body.input))).toEqual([50, 20, 20, 50])
+})
+
+test("普通对话和禁用历史封装不主动打包", async () => {
+  const fixture = await site()
+  for (const historyPacking of [true, false]) {
+    const plugin = await OmniAiPlugin({}, { baseUrl: fixture.origin + "/v1", proactiveHistory: true, historyPacking })
+    const input = historyPacking ? Array.from({ length: 80 }, () => ({ role: "assistant", content: "hi" })) : history(80)
+    await sendHistory(fixture, plugin, input)
+    expect(fixture.calls.at(-1).body.input).toEqual(input)
+  }
 })
 
 test("105 个原生调用触发学习和一次恢复，重启后使用缓存，缓存不含 key", async () => {

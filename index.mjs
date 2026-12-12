@@ -140,6 +140,7 @@ export const OmniAiPlugin = async (input = {}, options = {}) => {
   const panelBase = new URL(options.panelBaseUrl ?? new URL(baseUrl).origin).href.replace(/\/+$/, "")
   const loginUrl = `${panelBase}/login`
   const historyPacking = options.historyPacking !== false
+  const proactiveHistory = () => input?.magpie?.option?.(PROVIDER, "proactive-history") ?? options.proactiveHistory ?? false
   const turnLimits = createTurnLimitCache(input.directory ?? input.worktree)
   const renewing = new Map()
   const renewedSessions = new Map()
@@ -334,7 +335,9 @@ export const OmniAiPlugin = async (input = {}, options = {}) => {
         const pack = async () => {
           if (!historyPacking) return original
           const [users, models] = await Promise.all([turnLimits.get(userScope), turnLimits.get(modelScope)])
-          return { ...original, input: packResponsesHistory(original.input, users, models) }
+          return { ...original, input: packResponsesHistory(original.input, users, models, {
+            proactiveHistory: proactiveHistory(), omitArchivedReasoningCiphertext: true,
+          }) }
         }
         const send = async (body, retryable) => {
           headers.delete("content-length")
@@ -381,6 +384,10 @@ export const OmniAiPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: `data:image/png;base64,${readFileSync(new URL("./icon.png", import.meta.url)).toString("base64")}`,
+      options: [{
+        key: "proactive-history", label: "长工具会话主动归档", default: true, placement: "top",
+        description: "所有 Responses 模型：达到 80 个模型输出条目后分批归档已完成的工具历史。关闭后仍按上游明确的轮次限制处理。",
+      }],
       methods: [
         {
           type: "oauth",
