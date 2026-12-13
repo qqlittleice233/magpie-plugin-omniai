@@ -24,6 +24,7 @@ async function site() {
     checkedIn: false, claimCalls: 0, refreshCalls: 0, modelCeiling: 100,
     activeToken: "web-valid", brokenPages: false, failedClaims: false, claimAmount: "328.00000000",
     pagesChange: false, keys: [{ id: 1, key: "sk-fixture", group_id: 2, status: "active" }],
+    models: [{ id: "gpt-6.1-sol", display_name: "GPT-6.1 Sol" }],
     streamError: false, streamAfterOutput: false, availableKeys: true,
   }
   const server = createServer(async (request, response) => {
@@ -73,7 +74,7 @@ async function site() {
     if (url.pathname.startsWith("/v1/") && request.headers.authorization !== "Bearer sk-fixture") {
       return json({ error: { code: "invalid_api_key", message: "invalid key" } }, 401)
     }
-    if (url.pathname === "/v1/models") return json({ data: [{ id: "gpt-6.1-sol", display_name: "GPT-6.1 Sol" }] })
+    if (url.pathname === "/v1/models") return json({ data: state.models })
     if (url.pathname === "/v1/usage") return json({
       balance: 50, unit: "USD", planName: "钱包余额",
       usage: { today: { actual_cost: 2.5, requests: 3, total_tokens: 400 } },
@@ -147,6 +148,22 @@ test("API Key 登录校验真实模型接口，不能使用该凭据签到", asy
   expect(usage.balance).toBe("50.00 USD")
   expect(usage.windows[0].balance).toBe(50)
   expect(fixture.state.claimCalls).toBe(0)
+})
+
+test("GPT-6.2/6.3 动态模型列表采用 API 窗口规格，不落到通用 128k 兜底", async () => {
+  const fixture = await site()
+  fixture.state.models = [
+    { id: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" },
+    { id: "gpt-6.2-astra", display_name: "GPT-6.2 Astra" },
+    { id: "gpt-6.3-astra", display_name: "GPT-6.3 Astra" },
+    { id: "future-model", display_name: "Future Model" },
+  ]
+  const models = await fixture.plugin.provider.models({ models: {} }, { auth: fixture.auth })
+  for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
+    expect(models[id].limit).toEqual({ context: 1050000, output: 128000 })
+    expect(models[id].reasoning).toBe(true)
+  }
+  expect(models["future-model"].limit).toEqual({ context: 128000, output: 32768 })
 })
 
 test("分页不完整时拒绝登录且不创建 API Key", async () => {
